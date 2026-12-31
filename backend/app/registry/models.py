@@ -33,7 +33,7 @@ class ApiTool(BaseModel):
     description: str = ""
     http_method: str
     endpoint: str
-    base_url: str = "https://api-m.sandbox.paypal.com"
+    base_url: str = ""
     path_parameters: list[ParameterSpec] = Field(default_factory=list)
     query_parameters: list[ParameterSpec] = Field(default_factory=list)
     header_parameters: list[ParameterSpec] = Field(default_factory=list)
@@ -47,7 +47,7 @@ class ApiTool(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     example_queries: list[str] = Field(default_factory=list)
     risk: RiskLevel = "unknown"
-    source_type: str = "openapi"
+    source_type: str = "spec"
     source_reference: str = ""
     tags: list[str] = Field(default_factory=list)
 

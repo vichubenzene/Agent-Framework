@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config import get_settings
 from app.llm.ollama_client import OllamaError
 from app.observability.traces import TraceRecord
-from app.registry.openapi_parser import SpecParseError
+from app.registry.general_parser import SpecParseError
 from app.runtime import runtime
 from app.sessions.manager import SessionLimitError, SessionNotFoundError
 from app.sessions.models import ChatMessage
@@ -158,10 +158,10 @@ def get_tool(tool_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/tools/import")
-async def import_tools(file: UploadFile = File(...), fmt: str = Query("auto")) -> dict[str, Any]:
+async def import_tools(file: UploadFile = File(...)) -> dict[str, Any]:
     payload = await _read_upload(file)
     try:
-        tools = runtime.registry.import_bytes(payload, filename=file.filename or "upload", fmt=fmt)  # type: ignore[arg-type]
+        tools = runtime.registry.import_bytes(payload, filename=file.filename or "upload")
     except SpecParseError as exc:
         raise HTTPException(400, str(exc)) from exc
     runtime.retriever.rebuild()

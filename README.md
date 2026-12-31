@@ -59,7 +59,7 @@ Set `USE_LLM_ADVISOR=true` in `.env` if you want Qwen to pick among the shortlis
 
 ## Bundled APIs
 
-Official PayPal OpenAPI specs under `data/api_specs/paypal/`:
+Bundled REST specs under `data/api_specs/paypal/` (JSON with a `paths` map). The parser is general: drop any similar spec into `data/api_specs/`.
 
 | Spec | Typical operations |
 | --- | --- |
@@ -70,7 +70,7 @@ Official PayPal OpenAPI specs under `data/api_specs/paypal/`:
 | Catalogs products v1 | create / list catalog products |
 | Reporting transactions v1 | transaction search / reporting |
 
-Import extra OpenAPI, Postman, or internal JSON via `POST /api/tools/import`. Registry stays in memory until the process restarts.
+Specs are loaded from `data/api_specs/` on startup. Extra spec files can be posted to `POST /api/tools/import`. The catalog stays in memory until the process restarts.
 
 ## Example questions in the UI
 
@@ -167,9 +167,3 @@ curl -s -X POST http://127.0.0.1:8000/api/chat -H "Content-Type: application/jso
 cd backend
 .venv\Scripts\python.exe -m pytest -q
 ```
-
-## Notes
-
-- No OpenAI key. Embeddings are local `qwen3-embedding:0.6b`.
-- `API_EXECUTION_ENABLED=true` is rejected. Live execution is not in this version.
-- Chat sessions and the vector index live only in this process.

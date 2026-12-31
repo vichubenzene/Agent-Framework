@@ -1,16 +1,11 @@
 from __future__ import annotations
 
 from threading import RLock
-from typing import Any, Literal
 
 import yaml
 
-from app.registry.internal_parser import parse_internal
 from app.registry.models import ApiTool
-from app.registry.openapi_parser import SpecParseError, parse_openapi
-from app.registry.postman_parser import parse_postman
-
-ImportFormat = Literal["auto", "postman", "openapi", "internal"]
+from app.registry.general_parser import SpecParseError, parse_spec
 
 
 class ToolRegistry:
@@ -46,45 +41,11 @@ class ToolRegistry:
     def categories(self) -> list[str]:
         return sorted({t.category for t in self.list_tools() if t.category})
 
-    def import_bytes(self, payload: bytes, filename: str = "", fmt: ImportFormat = "auto") -> list[ApiTool]:
+    def import_bytes(self, payload: bytes, filename: str = "") -> list[ApiTool]:
         text = payload.decode("utf-8-sig")
-        detected = fmt if fmt != "auto" else detect_format(text, filename)
-        if detected == "postman":
-            import json
-
-            try:
-                document = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise SpecParseError(f"Invalid JSON: {exc}") from exc
-            tools = parse_postman(document, source_reference=filename)
-        elif detected == "internal":
-            import json
-
-            try:
-                document = json.loads(text)
-            except json.JSONDecodeError:
-                document = yaml.safe_load(text)
-            tools = parse_internal(document, source_reference=filename)
-        else:
-            document = yaml.safe_load(text)
-            if not isinstance(document, dict):
-                raise SpecParseError("OpenAPI document must be an object")
-            tools = parse_openapi(document, source_reference=filename)
+        document = yaml.safe_load(text)
+        if not isinstance(document, dict):
+            raise SpecParseError("API spec must be an object")
+        tools = parse_spec(document, source_reference=filename)
         self.add_tools(tools)
         return tools
-
-
-def detect_format(text: str, filename: str = "") -> ImportFormat:
-    lower = filename.lower()
-    sample = text.lstrip()[:400].lower()
-    if "postman" in lower or "schema.getpostman.com" in sample:
-        return "postman"
-    if '"tool_id"' in sample or sample.startswith('{"tools"') or '"tools":' in sample:
-        return "internal"
-    if "openapi" in sample or "swagger" in sample or lower.endswith((".yaml", ".yml")):
-        return "openapi"
-    if sample.startswith("{"):
-        if '"item"' in sample and '"info"' in sample:
-            return "postman"
-        return "openapi"
-    return "openapi"

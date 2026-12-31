@@ -12,17 +12,17 @@ class SpecParseError(ValueError):
     pass
 
 
-def parse_openapi(document: dict[str, Any] | str, source_reference: str = "") -> list[ApiTool]:
+def parse_spec(document: dict[str, Any] | str, source_reference: str = "") -> list[ApiTool]:
     if isinstance(document, str):
         document = _load_text(document)
     if not isinstance(document, dict):
-        raise SpecParseError("OpenAPI document must be an object")
-    if "openapi" not in document and "swagger" not in document:
-        raise SpecParseError("Not an OpenAPI or Swagger document")
+        raise SpecParseError("API spec must be an object")
+    if "paths" not in document:
+        raise SpecParseError("API spec must include a paths object")
     info = document.get("info") or {}
     service = str(info.get("title") or "api")
     servers = document.get("servers") or []
-    base_url = "https://api-m.sandbox.paypal.com"
+    base_url = ""
     if servers and isinstance(servers[0], dict) and servers[0].get("url"):
         base_url = str(servers[0]["url"]).rstrip("/")
     paths = document.get("paths") or {}
@@ -58,9 +58,9 @@ def _load_text(text: str) -> dict[str, Any]:
     try:
         data = yaml.safe_load(text)
     except Exception as exc:
-        raise SpecParseError(f"Unable to parse OpenAPI YAML/JSON: {exc}") from exc
+        raise SpecParseError(f"Unable to parse API spec YAML/JSON: {exc}") from exc
     if not isinstance(data, dict):
-        raise SpecParseError("OpenAPI document must be an object")
+        raise SpecParseError("API spec must be an object")
     return data
 
 
@@ -179,7 +179,7 @@ def _operation_to_tool(
         aliases=[a for a in [op_id, name] if a],
         example_queries=[name, description[:160], f"{method} {path}"],
         risk=classify_risk(method, name, description),  # type: ignore[arg-type]
-        source_type="openapi",
+        source_type="spec",
         source_reference=source_reference,
         tags=tags,
     )
