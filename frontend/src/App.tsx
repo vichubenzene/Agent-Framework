@@ -15,7 +15,8 @@ const SUGGESTIONS = [
 ];
 
 export default function App() {
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState(true);
+  const [activity, setActivity] = useState<string[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [maxSessions, setMaxSessions] = useState(5);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -43,7 +44,7 @@ export default function App() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, loading]);
+  }, [messages, loading, activity]);
 
   async function bootstrap() {
     try {
@@ -103,9 +104,20 @@ export default function App() {
     setInput("");
     setError(null);
     setMessages((m) => [...m, { id: crypto.randomUUID(), role: "user", content }]);
+    setActivity([]);
     setLoading(true);
     try {
-      const payload = await api.chat(activeId, content);
+      let payload: ChatResponse | undefined;
+      for await (const event of api.chatStream(activeId, content)) {
+        if (event.type === "status" && event.text) {
+          setActivity((lines) => [...lines, event.text]);
+        } else if (event.type === "error") {
+          throw new Error(event.detail || "Chat failed");
+        } else if (event.type === "done") {
+          payload = event.payload;
+        }
+      }
+      if (!payload) throw new Error("The agent did not return a response.");
       setLastResponse(payload);
       setMessages((m) => [
         ...m,
@@ -121,6 +133,7 @@ export default function App() {
       setError(err instanceof Error ? err.message : "Chat failed");
     } finally {
       setLoading(false);
+      setActivity([]);
     }
   }
 
@@ -250,7 +263,23 @@ export default function App() {
                   ) : null}
                 </div>
               ))}
-              {loading ? <p className="mx-auto max-w-3xl text-sm text-zinc-500">Working…</p> : null}
+              {loading ? (
+                <div className="mx-auto w-full max-w-3xl rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 font-mono text-xs leading-6 text-zinc-400">
+                  {activity.length ? (
+                    activity.map((line, i) => (
+                      <p key={`${i}-${line}`} className={i === activity.length - 1 ? "text-zinc-100" : ""}>
+                        {line}
+                        {i === activity.length - 1 ? <ThinkingDots /> : null}
+                      </p>
+                    ))
+                  ) : (
+                    <p className="inline-flex items-center text-zinc-100">
+                      Thinking
+                      <ThinkingDots />
+                    </p>
+                  )}
+                </div>
+              ) : null}
               {error ? <p className="mx-auto max-w-3xl text-sm text-rose-600">{error}</p> : null}
               <div ref={endRef} />
             </div>
@@ -287,6 +316,16 @@ export default function App() {
         </div>
       </main>
     </div>
+  );
+}
+
+function ThinkingDots() {
+  return (
+    <span className="thinking-dots" aria-hidden="true">
+      <span />
+      <span />
+      <span />
+    </span>
   );
 }
 

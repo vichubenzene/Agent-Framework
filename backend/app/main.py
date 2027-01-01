@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
 from time import perf_counter
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
@@ -226,40 +227,75 @@ def session_traces(session_id: str) -> dict[str, Any]:
 
 @app.post("/api/chat")
 def chat(body: ChatRequest) -> dict[str, Any]:
+    payload: dict[str, Any] | None = None
+    for event in _run_chat_events(body.session_id, body.message):
+        if event.get("type") == "error":
+            raise HTTPException(int(event.get("status") or 500), event.get("detail") or "Chat failed")
+        if event.get("type") == "done":
+            payload = event.get("payload")
+    if not payload:
+        raise HTTPException(500, "The agent failed to produce a recommendation. No external API was executed.")
+    return payload
+
+
+@app.post("/api/chat/stream")
+def chat_stream(body: ChatRequest) -> StreamingResponse:
+    def events() -> Iterator[str]:
+        for event in _run_chat_events(body.session_id, body.message):
+            yield f"data: {json.dumps(event, default=str)}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+def _run_chat_events(session_id: str, message: str) -> Iterator[dict[str, Any]]:
     if runtime.graph is None:
-        raise HTTPException(503, "Agent graph is not initialized")
-    runtime.sessions.get(body.session_id)
-    lock = runtime.sessions.lock_for(body.session_id)
+        yield {"type": "error", "status": 503, "detail": "Agent graph is not initialized"}
+        return
+    runtime.sessions.get(session_id)
+    lock = runtime.sessions.lock_for(session_id)
     started = perf_counter()
     request_id = str(uuid4())
     with lock:
-        runtime.sessions.add_message(body.session_id, ChatMessage(role="user", content=body.message))
+        yield {"type": "status", "text": "Stored your message in the session."}
+        runtime.sessions.add_message(session_id, ChatMessage(role="user", content=message))
+        state: dict[str, Any] = {
+            "session_id": session_id,
+            "user_message": message,
+            "request_id": request_id,
+            "warnings": [],
+            "retry_count": 0,
+        }
+        yield {"type": "status", "text": "Starting the agent (router → retriever → advisor)."}
         try:
-            result = runtime.graph.invoke(
-                {
-                    "session_id": body.session_id,
-                    "user_message": body.message,
-                    "request_id": request_id,
-                    "warnings": [],
-                    "retry_count": 0,
-                },
-                {"recursion_limit": runtime.settings.max_agent_steps},
-            )
+            for event in runtime.graph.stream(state, {"recursion_limit": runtime.settings.max_agent_steps}, stream_mode="updates"):
+                if not isinstance(event, dict):
+                    continue
+                for node, update in event.items():
+                    if isinstance(update, dict):
+                        state.update(update)
+                    for line in _status_lines(str(node), update if isinstance(update, dict) else {}):
+                        yield {"type": "status", "text": line}
         except OllamaError as exc:
             logger.warning("Ollama unavailable during chat: %s", exc)
-            raise HTTPException(503, str(exc)) from exc
+            yield {"type": "error", "status": 503, "detail": str(exc)}
+            return
         except Exception:
             logger.exception("Agent graph failed before a recommendation could be produced")
-            raise HTTPException(500, "The agent failed to produce a recommendation. No external API was executed.")
-        response = result.get("final_response") or {}
+            yield {"type": "error", "status": 500, "detail": "The agent failed to produce a recommendation. No external API was executed."}
+            return
+        response = state.get("final_response") or {}
         elapsed = (perf_counter() - started) * 1000
         response["processing_time_ms"] = elapsed
         response["request_id"] = request_id
-        response["session_id"] = body.session_id
+        response["session_id"] = session_id
         meta = response.get("retrieved_candidates") or {}
         trace = TraceRecord(
             request_id=request_id,
-            session_id=body.session_id,
+            session_id=session_id,
             request_type=response.get("request_type"),
             retrieval_mode=meta.get("retrieval_mode"),
             total_tool_count=runtime.registry.count(),
@@ -268,8 +304,8 @@ def chat(body: ChatRequest) -> dict[str, Any]:
             ranking_scores=meta.get("ranking_scores") or {},
             embedding_latency_ms=meta.get("embedding_latency_ms") or 0.0,
             retrieval_latency_ms=meta.get("retrieval_latency_ms") or 0.0,
-            llm_latency_ms=result.get("llm_latency_ms") or 0.0,
-            retry_count=result.get("retry_count") or 0,
+            llm_latency_ms=state.get("llm_latency_ms") or 0.0,
+            retry_count=state.get("retry_count") or 0,
             total_processing_ms=elapsed,
             recommendation_status="clarification" if response.get("clarification_question") else "ok",
             semantic_ids=meta.get("semantic_candidates") or [],
@@ -277,18 +313,67 @@ def chat(body: ChatRequest) -> dict[str, Any]:
             warnings=response.get("warnings") or [],
         )
         runtime.observability.add(trace)
-        runtime.sessions.add_trace(body.session_id, trace.model_dump())
+        runtime.sessions.add_trace(session_id, trace.model_dump())
         runtime.sessions.add_message(
-            body.session_id,
+            session_id,
             ChatMessage(role="assistant", content=response.get("answer_summary") or "", payload=response),
         )
         runtime.sessions.update(
-            body.session_id,
-            extracted_parameters=result.get("extracted_parameters") or {},
+            session_id,
+            extracted_parameters=state.get("extracted_parameters") or {},
             pending_clarification=response.get("clarification_question"),
             previous_recommendations=response.get("recommended_apis") or response.get("multi_step_plan") or [],
         )
-        return response
+        yield {"type": "done", "payload": response}
+
+
+def _status_lines(node: str, update: dict[str, Any]) -> list[str]:
+    if node == "router":
+        route = update.get("route")
+        label = {"recommend": "API discovery", "knowledge": "knowledge retrieval", "system": "system search"}.get(str(route), str(route))
+        lines = [f"Router: classified as {label}."]
+        amount = (update.get("extracted_parameters") or {}).get("amount")
+        if amount:
+            lines.append(f"Router: noted amount {amount}.")
+        return lines
+    if node == "retriever":
+        if update.get("system_search_result"):
+            matches = (update.get("system_search_result") or {}).get("matches") or []
+            return [
+                "Retriever: querying registry, config, and session traces.",
+                f"Retriever: system search returned {len(matches)} group(s).",
+            ]
+        if "knowledge_hits" in update and not update.get("retrieved_tool_ids"):
+            hits = update.get("knowledge_hits") or []
+            if not hits:
+                return ["Retriever: searched documents — no matching chunks."]
+            names = ", ".join(sorted({str(h.get("document_name") or "document") for h in hits}))
+            return [f"Retriever: found {len(hits)} knowledge chunk(s) in {names}."]
+        ids = update.get("retrieved_tool_ids") or []
+        mode = update.get("retrieval_mode") or "hybrid"
+        if ids:
+            return [
+                f"Retriever: {mode} search over the tool catalog.",
+                f"Retriever: shortlisted {len(ids)} tool(s) — {', '.join(ids[:5])}.",
+            ]
+        return [f"Retriever: {mode} search found no matching tools."]
+    if node == "advisor":
+        payload = update.get("final_response") or {}
+        kind = payload.get("request_type")
+        if kind == "api_plan":
+            n = len(payload.get("multi_step_plan") or [])
+            return [f"Advisor: assembled a {n}-step plan (not executed)."]
+        if kind == "knowledge":
+            return ["Advisor: writing an answer from retrieved excerpts."]
+        if kind == "system_search":
+            return ["Advisor: formatting system search results."]
+        if kind == "clarification":
+            return ["Advisor: asking for a missing required value."]
+        recs = payload.get("recommended_apis") or []
+        if recs:
+            return [f"Advisor: ranked {len(recs)} API recommendation(s)."]
+        return ["Advisor: finished — no live API was called."]
+    return [f"{node}: working…"]
 
 
 async def _read_upload(file: UploadFile) -> bytes:
