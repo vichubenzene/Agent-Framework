@@ -24,7 +24,7 @@ class OllamaError(RuntimeError):
 class OllamaClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._timeout = httpx.Timeout(12.0, connect=5.0)
+        self._timeout = httpx.Timeout(20.0, connect=5.0)
 
     def health(self) -> dict[str, Any]:
         try:

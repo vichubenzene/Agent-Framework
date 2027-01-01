@@ -16,27 +16,6 @@ from app.validation.parameters import (
 )
 
 
-def materialize_recommendations(plan: PlanResult, registry: ToolRegistry, extra_params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    extra_params = extra_params or {}
-    recs = []
-    for choice in plan.selected_tools:
-        tool = registry.get(choice.tool_id)
-        if tool:
-            recs.append(build_recommendation(tool, choice, extra_params))
-    if not recs:
-        for step in plan.steps:
-            tool = registry.get(step.tool_id)
-            if tool:
-                recs.append(
-                    build_recommendation(
-                        tool,
-                        ToolChoice(tool_id=step.tool_id, reason=step.notes or f"Step {step.step}", parameters=step.parameters, missing_parameters=step.missing_parameters),
-                        extra_params,
-                    )
-                )
-    return recs
-
-
 def materialize_steps(plan: PlanResult, registry: ToolRegistry, extra_params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     extra_params = extra_params or {}
     out = []
@@ -45,7 +24,12 @@ def materialize_steps(plan: PlanResult, registry: ToolRegistry, extra_params: di
         if not tool:
             continue
         params = {**extra_params, **step.parameters}
-        missing = missing_required(tool, params)
+        rec = build_recommendation(
+            tool,
+            ToolChoice(tool_id=step.tool_id, reason=step.notes or f"Step {step.step}", parameters=params, missing_parameters=step.missing_parameters),
+            params,
+        )
+        missing = rec["missing_parameters"]
         ready = not missing and all(dep < step.step for dep in step.depends_on)
         out.append(
             {
@@ -53,16 +37,19 @@ def materialize_steps(plan: PlanResult, registry: ToolRegistry, extra_params: di
                 "tool_id": tool.tool_id,
                 "api_name": tool.name,
                 "http_method": tool.http_method,
-                "endpoint": tool.endpoint,
+                "endpoint": rec["endpoint"],
                 "parameters": params,
+                "request_body": rec.get("request_body"),
+                "example_curl": rec.get("example_curl"),
                 "depends_on": step.depends_on,
-                "output_ref": step.output_ref or f"$steps.{step.step}.response",
-                "expected_output": step.expected_output,
+                "output_ref": step.output_ref or (f"$steps.{step.depends_on[-1]}.response" if step.depends_on else ""),
+                "expected_output": step.expected_output or rec.get("response_note") or "",
+                "expected_status_code": rec.get("expected_status_code"),
+                "expected_response_body": rec.get("expected_response_body"),
                 "missing_parameters": missing,
-                "ready": ready and not missing,
+                "ready": ready,
                 "notes": (
-                    "This step depends on a value returned by an earlier recommended call. "
-                    "The value is a structured output reference, not an executed result."
+                    "Uses $steps output from an earlier planned call. That value is a reference, not an executed result."
                     if step.depends_on
                     else step.notes
                 ),
@@ -133,5 +120,5 @@ def expected_note(example: ResponseExample | None) -> str:
     if example.source == "documented":
         return "Documented example from the imported API specification. This is not a live API result."
     if example.source == "illustrative":
-        return "Illustrative example derived from schema. Not a documented PayPal response and not executed."
+        return "Illustrative example derived from schema. Not a live API result."
     return "Expected response structure is unknown."

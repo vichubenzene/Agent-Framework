@@ -59,7 +59,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Scalable Agentic API Recommender",
-    description="Local multi-agent API recommendation system (router, retriever, advisor). No external financial APIs are executed.",
+    description="Local retrieval-driven API recommender (router, retriever, advisor). Spec responses are expected results, not live execution.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -282,14 +282,12 @@ def chat(body: ChatRequest) -> dict[str, Any]:
             body.session_id,
             ChatMessage(role="assistant", content=response.get("answer_summary") or "", payload=response),
         )
-        if result.get("extracted_parameters"):
-            runtime.sessions.update(
-                body.session_id,
-                extracted_parameters=result.get("extracted_parameters"),
-                entities=result.get("entities"),
-                objective=result.get("objective"),
-                pending_clarification=result.get("clarification_question"),
-            )
+        runtime.sessions.update(
+            body.session_id,
+            extracted_parameters=result.get("extracted_parameters") or {},
+            pending_clarification=response.get("clarification_question"),
+            previous_recommendations=response.get("recommended_apis") or response.get("multi_step_plan") or [],
+        )
         return response
 
 

@@ -1,31 +1,24 @@
 import type { ChatResponse } from "../types/api";
 
-export function Insights({ data, llmMs }: { data?: ChatResponse; llmMs?: number }) {
+export function Insights({ data }: { data?: ChatResponse }) {
   const r = data?.retrieved_candidates;
-  if (!r) return <p className="text-sm text-zinc-500">No retrieval yet.</p>;
-  const scores = Object.entries(r.ranking_scores || {}).slice(0, 8);
+  if (!data) return <p className="text-sm text-zinc-500">No request yet.</p>;
+  const scores = Object.entries(r?.ranking_scores || {}).slice(0, 6);
   return (
     <div className="space-y-2 text-sm">
-      <Row k="Registered tools" v={String(r.total_registered_tools ?? "—")} />
-      <Row k="Mode" v={r.retrieval_mode || "—"} />
-      <Row k="Semantic candidates" v={String(r.semantic_candidates?.length ?? 0)} />
-      <Row k="Keyword candidates" v={String(r.keyword_candidates?.length ?? 0)} />
-      <Row k="Shortlist" v={(r.final_shortlist || []).join(", ") || "—"} />
-      <Row k="Selected" v={(r.selected || []).join(", ") || "—"} />
-      <Row k="Retrieval" v={`${(r.retrieval_latency_ms || 0).toFixed(1)} ms`} />
-      <Row k="Embedding" v={`${(r.embedding_latency_ms || 0).toFixed(1)} ms`} />
-      <Row k="Total" v={`${(data?.processing_time_ms || 0).toFixed(1)} ms`} />
-      {llmMs ? <Row k="LLM (approx)" v={`${llmMs.toFixed(1)} ms`} /> : null}
-      <div>
-        <div className="text-xs uppercase text-zinc-500">Ranking scores (RRF, not probabilities)</div>
-        <ul className="mt-1 space-y-1 font-mono text-xs">
+      <Row k="Type" v={data.request_type || "—"} />
+      <Row k="Mode" v={r?.retrieval_mode || "—"} />
+      <Row k="Shortlist" v={(r?.final_shortlist || []).slice(0, 5).join(", ") || "—"} />
+      <Row k="Retrieval" v={`${(r?.retrieval_latency_ms || 0).toFixed(0)} ms`} />
+      {scores.length ? (
+        <ul className="space-y-1 font-mono text-xs text-zinc-500">
           {scores.map(([id, score]) => (
             <li key={id}>
-              {id}: {score.toFixed(4)}
+              {id}: {score.toFixed(3)}
             </li>
           ))}
         </ul>
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -33,7 +26,7 @@ export function Insights({ data, llmMs }: { data?: ChatResponse; llmMs?: number 
 function Row({ k, v }: { k: string; v: string }) {
   return (
     <div className="flex gap-2">
-      <span className="w-40 shrink-0 text-zinc-500">{k}</span>
+      <span className="w-24 shrink-0 text-zinc-500">{k}</span>
       <span className="break-all">{v}</span>
     </div>
   );

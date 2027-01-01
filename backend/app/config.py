@@ -44,9 +44,7 @@ class Settings(BaseSettings):
     knowledge_chunk_overlap: int = 120
     embedding_batch_size: int = 32
     llm_json_repair_attempts: int = 0
-    max_subqueries: int = 4
-    retrieval_retry_limit: int = 2
-    use_llm_advisor: bool = False
+    use_llm_advisor: bool = True
 
     data_dir: Path = Field(default_factory=lambda: ROOT_DIR / "data")
 

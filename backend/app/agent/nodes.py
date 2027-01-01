@@ -3,16 +3,24 @@ from __future__ import annotations
 from time import perf_counter
 from typing import Any
 
-from app.agent.prompts import ADVISOR_SYSTEM, ROUTER_HINTS
+from app.agent.context import (
+    classify_route,
+    contextualize_query,
+    extract_parameters,
+    heuristic_steps,
+    history_text,
+)
+from app.agent.prompts import ADVISOR_SYSTEM, KNOWLEDGE_SYSTEM
 from app.agent.state import AgentState
 from app.llm.ollama_client import OllamaClient, OllamaError
-from app.llm.schemas import AdvisorPick, ToolChoice
+from app.llm.schemas import AdvisorDecision, PlanResult, PlanStep, ToolChoice
 from app.registry.registry import ToolRegistry
 from app.retrieval.hybrid import HybridRetriever
 from app.sessions.manager import SessionManager
-from app.tools.api_planner import build_recommendation
+from app.tools.api_planner import build_recommendation, materialize_steps
 from app.tools.knowledge_rag import KnowledgeRAG
 from app.tools.system_search import system_search
+from app.validation.plan import validate_plan
 
 
 class AgentDependencies:
@@ -36,17 +44,28 @@ class AgentDependencies:
 
 
 def router_agent(state: AgentState, deps: AgentDependencies) -> AgentState:
-    text = (state.get("user_message") or "").lower()
-    if any(hint in text for hint in ROUTER_HINTS):
-        route = "system"
-    else:
-        route = "recommend"
-    return {**state, "route": route, "warnings": list(state.get("warnings") or []), "llm_latency_ms": 0.0}
+    route = classify_route(state.get("user_message") or "")
+    session = _session(deps, state)
+    params = extract_parameters(state.get("user_message") or "", session.extracted_parameters if session else {})
+    query = contextualize_query(
+        state.get("user_message") or "",
+        session,
+        max_messages=deps.settings.max_context_messages,
+    )
+    return {
+        **state,
+        "route": route,
+        "extracted_parameters": params,
+        "contextualized_query": query,
+        "warnings": list(state.get("warnings") or []),
+        "llm_latency_ms": 0.0,
+    }
 
 
 def retrieval_agent(state: AgentState, deps: AgentDependencies) -> AgentState:
-    if state.get("route") == "system":
-        session = deps.sessions.get(state["session_id"])
+    route = state.get("route") or "recommend"
+    session = _session(deps, state)
+    if route == "system":
         result = system_search(
             state["user_message"],
             registry=deps.registry,
@@ -54,45 +73,52 @@ def retrieval_agent(state: AgentState, deps: AgentDependencies) -> AgentState:
             config=deps.config_public,
             retrieval_mode=deps.retriever.mode,
         )
-        summary = "In-memory system status. No external API was executed."
-        return {
-            **state,
-            "answer_summary": summary,
-            "recommendations": [],
-            "final_response": _pack(
-                state,
-                deps,
-                request_type="system_search",
-                summary=summary,
-                recs=[],
-                extra={"system_search": result},
-            ),
-        }
+        return {**state, "system_search_result": result, "retrieved_tool_ids": [], "knowledge_hits": []}
 
-    found = deps.retriever.search(state["user_message"], top_k=deps.settings.final_top_k)
-    ids = [c.tool_id for c in found.candidates]
-    scores = {c.tool_id: float(c.rrf_score) for c in found.candidates}
+    if route == "knowledge":
+        hits = deps.knowledge.search(state.get("contextualized_query") or state["user_message"], top_k=4)
+        return {**state, "knowledge_hits": hits, "retrieved_tool_ids": [], "system_search_result": None}
+
+    found = deps.retriever.search(
+        state.get("contextualized_query") or state["user_message"],
+        top_k=deps.settings.final_top_k,
+    )
     warnings = list(state.get("warnings") or [])
     if found.warning:
         warnings.append(found.warning)
     return {
         **state,
-        "retrieved_tool_ids": ids,
-        "ranking_scores": scores,
+        "retrieved_tool_ids": [c.tool_id for c in found.candidates],
+        "ranking_scores": {c.tool_id: float(c.rrf_score) for c in found.candidates},
         "retrieval_mode": found.mode,
         "embedding_latency_ms": found.embedding_latency_ms,
         "retrieval_latency_ms": found.latency_ms,
+        "semantic_ids": found.semantic_ids,
+        "keyword_ids": found.keyword_ids,
         "warnings": warnings,
+        "knowledge_hits": [],
+        "system_search_result": None,
     }
 
 
 def advisor_agent(state: AgentState, deps: AgentDependencies) -> AgentState:
-    if state.get("final_response"):
-        return state
+    route = state.get("route") or "recommend"
+    if route == "system":
+        summary = "In-memory system status. No external API was executed."
+        return {
+            **state,
+            "answer_summary": summary,
+            "recommendations": [],
+            "final_response": _pack(state, deps, "system_search", summary, [], extra={"system_search": state.get("system_search_result")}),
+        }
+
+    if route == "knowledge":
+        return _knowledge_answer(state, deps)
 
     ids = list(state.get("retrieved_tool_ids") or [])
-    if not ids:
-        summary = "No matching registered API was found. Try naming the PayPal resource (invoice, payout, payment, dispute)."
+    tools = [t for tid in ids if (t := deps.registry.get(tid))]
+    if not tools:
+        summary = "No matching registered API was found. Try naming the resource (invoice, payout, payment, dispute)."
         return {
             **state,
             "answer_summary": summary,
@@ -100,64 +126,212 @@ def advisor_agent(state: AgentState, deps: AgentDependencies) -> AgentState:
             "final_response": _pack(state, deps, "api_recommendation", summary, []),
         }
 
-    chosen = ids[:3]
-    summary = "Recommended the top matching registered APIs. No external API was executed."
-    llm_ms = 0.0
-    if getattr(deps.settings, "use_llm_advisor", False):
-        t0 = perf_counter()
-        try:
-            slim = []
-            for tool_id in ids[:5]:
-                tool = deps.registry.get(tool_id)
-                if not tool:
-                    continue
-                slim.append(
-                    {
-                        "tool_id": tool.tool_id,
-                        "name": tool.name,
-                        "method": tool.http_method,
-                        "endpoint": tool.endpoint,
-                        "description": (tool.description or "")[:180],
-                    }
-                )
-            pick = deps.llm.generate_json(
-                AdvisorPick,
-                system=ADVISOR_SYSTEM,
-                user=f"User: {state['user_message']}\nShortlist: {slim}",
-            )
-            allowed = set(ids)
-            llm_ids = [tool_id for tool_id in pick.tool_ids if tool_id in allowed]
-            if llm_ids:
-                chosen = llm_ids[:3]
-            if pick.summary.strip():
-                summary = pick.summary.strip()
-        except OllamaError as exc:
-            warnings = list(state.get("warnings") or [])
-            warnings.append(f"Advisor LLM skipped ({exc}). Used retrieval ranking instead.")
-            state = {**state, "warnings": warnings}
-        llm_ms = (perf_counter() - t0) * 1000
+    params = dict(state.get("extracted_parameters") or {})
+    decision, llm_ms = _decide(state, deps, tools, params)
+    params.update(decision.parameters or {})
+    allowed = {t.tool_id for t in tools}
 
+    if decision.mode == "clarify" and (decision.clarification_question or "").strip():
+        summary = decision.summary or "A required value is missing."
+        return {
+            **state,
+            "answer_summary": summary,
+            "clarification_question": decision.clarification_question,
+            "extracted_parameters": params,
+            "llm_latency_ms": state.get("llm_latency_ms", 0.0) + llm_ms,
+            "recommendations": [],
+            "final_response": _pack(
+                state,
+                deps,
+                "clarification",
+                summary,
+                [],
+                extra={"clarification_question": decision.clarification_question, "missing_parameters": []},
+            ),
+        }
+
+    steps = [s for s in decision.steps if s.tool_id in allowed]
+    if decision.mode == "plan" and len(steps) >= 2:
+        plan = PlanResult(
+            selected_tools=[ToolChoice(tool_id=s.tool_id, parameters=params) for s in steps],
+            steps=_normalize_steps(steps, params),
+        )
+        errors = validate_plan(plan, deps.registry)
+        if errors:
+            warnings = list(state.get("warnings") or [])
+            warnings.extend(errors)
+            state = {**state, "warnings": warnings}
+            steps = []
+        else:
+            recs = [
+                build_recommendation(deps.registry.get(s.tool_id), ToolChoice(tool_id=s.tool_id, reason=s.notes or "Plan step", parameters=params), params)
+                for s in plan.steps
+                if deps.registry.get(s.tool_id)
+            ]
+            materialized = materialize_steps(plan, deps.registry, params)
+            summary = decision.summary or "Proposed a multi-step API plan. Nothing was executed."
+            return {
+                **state,
+                "recommendations": recs,
+                "multi_step_plan": materialized,
+                "answer_summary": summary,
+                "extracted_parameters": params,
+                "llm_latency_ms": state.get("llm_latency_ms", 0.0) + llm_ms,
+                "final_response": _pack(state, deps, "api_plan", summary, recs, extra={"multi_step_plan": materialized}),
+            }
+
+    chosen_ids = [tid for tid in decision.tool_ids if tid in allowed][:3] or [t.tool_id for t in tools[:3]]
     recs = []
-    for tool_id in chosen:
+    for i, tool_id in enumerate(chosen_ids):
         tool = deps.registry.get(tool_id)
         if not tool:
             continue
-        recs.append(
-            build_recommendation(
-                tool,
-                ToolChoice(tool_id=tool.tool_id, reason="Selected by the advisor agent from hybrid retrieval."),
-                {},
-            )
-        )
-    if not recs:
-        summary = "No matching registered API was found."
+        reason = "Highest retrieval match." if i == 0 else "Alternative from hybrid retrieval."
+        recs.append(build_recommendation(tool, ToolChoice(tool_id=tool_id, reason=reason, parameters=params), params))
+    summary = decision.summary or "Recommended matching registered APIs. No external API was executed."
     return {
         **state,
         "recommendations": recs,
         "answer_summary": summary,
+        "extracted_parameters": params,
         "llm_latency_ms": state.get("llm_latency_ms", 0.0) + llm_ms,
         "final_response": _pack(state, deps, "api_recommendation", summary, recs),
     }
+
+
+def _decide(
+    state: AgentState,
+    deps: AgentDependencies,
+    tools: list,
+    params: dict[str, Any],
+) -> tuple[AdvisorDecision, float]:
+    heuristic = _heuristic_decision(state.get("user_message") or "", tools, params)
+    if not getattr(deps.settings, "use_llm_advisor", False):
+        return heuristic, 0.0
+    slim = []
+    for tool in tools[:5]:
+        slim.append(
+            {
+                "tool_id": tool.tool_id,
+                "name": tool.name,
+                "method": tool.http_method,
+                "endpoint": tool.endpoint,
+                "description": (tool.description or "")[:160],
+                "required": [p.name for p in tool.required_parameters()[:8]],
+            }
+        )
+    session = _session(deps, state)
+    user = (
+        f"User: {state['user_message']}\n"
+        f"Known parameters: {params}\n"
+        f"Conversation:\n{history_text(session, deps.settings.max_context_messages)}\n"
+        f"Shortlist: {slim}"
+    )
+    t0 = perf_counter()
+    try:
+        pick = deps.llm.generate_json(AdvisorDecision, system=ADVISOR_SYSTEM, user=user)
+        if pick.mode == "plan" and len([s for s in pick.steps if s.tool_id]) < 2:
+            pick.mode = "single"
+        return pick, (perf_counter() - t0) * 1000
+    except OllamaError as exc:
+        warnings = list(state.get("warnings") or [])
+        warnings.append(f"Planner LLM skipped ({exc}). Used retrieval ranking.")
+        state["warnings"] = warnings
+        return heuristic, (perf_counter() - t0) * 1000
+
+
+def _heuristic_decision(query: str, tools: list, params: dict[str, Any]) -> AdvisorDecision:
+    ordered = heuristic_steps(query, tools)
+    if len(ordered) >= 2:
+        steps = []
+        for i, tool in enumerate(ordered, start=1):
+            depends = [i - 1] if i > 1 else []
+            steps.append(
+                PlanStep(
+                    step=i,
+                    tool_id=tool.tool_id,
+                    depends_on=depends,
+                    parameters=params,
+                    output_ref=f"$steps.{i}.response" if depends else "",
+                    notes=f"Step {i} based on verbs in the request.",
+                )
+            )
+        return AdvisorDecision(
+            mode="plan",
+            summary="Proposed a multi-step API plan from retrieved tools. Nothing was executed.",
+            tool_ids=[t.tool_id for t in ordered],
+            steps=steps,
+            parameters=params,
+        )
+    return AdvisorDecision(
+        mode="single",
+        summary="Recommended the top matching registered APIs. No external API was executed.",
+        tool_ids=[t.tool_id for t in tools[:3]],
+        parameters=params,
+    )
+
+
+def _normalize_steps(steps: list[PlanStep], params: dict[str, Any]) -> list[PlanStep]:
+    out: list[PlanStep] = []
+    for i, step in enumerate(steps, start=1):
+        depends = [d for d in step.depends_on if 1 <= d < i]
+        if i > 1 and not depends:
+            depends = [i - 1]
+        out.append(
+            step.model_copy(
+                update={
+                    "step": i,
+                    "depends_on": depends,
+                    "parameters": {**params, **(step.parameters or {})},
+                    "output_ref": step.output_ref or (f"$steps.{depends[-1]}.response" if depends else ""),
+                }
+            )
+        )
+    return out
+
+
+def _knowledge_answer(state: AgentState, deps: AgentDependencies) -> AgentState:
+    hits = list(state.get("knowledge_hits") or [])
+    llm_ms = 0.0
+    if not hits:
+        summary = "No knowledge documents are indexed. Import a PDF, Markdown, or text file, or ask for an API instead."
+        return {
+            **state,
+            "answer_summary": summary,
+            "final_response": _pack(state, deps, "knowledge", summary, []),
+        }
+    excerpts = "\n\n".join(
+        f"[{h.get('document_name')} p.{h.get('page') or '-'}] {h.get('excerpt')}" for h in hits
+    )
+    summary = "Retrieved document excerpts. No external API was executed."
+    if getattr(deps.settings, "use_llm_advisor", False):
+        t0 = perf_counter()
+        try:
+            summary = deps.llm.generate_text(
+                system=KNOWLEDGE_SYSTEM,
+                user=f"Question: {state['user_message']}\n\nExcerpts:\n{excerpts}",
+            ) or summary
+        except OllamaError as exc:
+            warnings = list(state.get("warnings") or [])
+            warnings.append(f"Knowledge LLM skipped ({exc}). Showing retrieved excerpts.")
+            state = {**state, "warnings": warnings}
+            summary = "Retrieved the following document excerpts:\n\n" + excerpts
+        llm_ms = (perf_counter() - t0) * 1000
+    else:
+        summary = "Retrieved the following document excerpts:\n\n" + excerpts
+    return {
+        **state,
+        "answer_summary": summary,
+        "llm_latency_ms": state.get("llm_latency_ms", 0.0) + llm_ms,
+        "final_response": _pack(state, deps, "knowledge", summary, []),
+    }
+
+
+def _session(deps: AgentDependencies, state: AgentState):
+    try:
+        return deps.sessions.get(state.get("session_id") or "")
+    except Exception:
+        return None
 
 
 def _pack(
@@ -168,18 +342,19 @@ def _pack(
     recs: list[dict[str, Any]],
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    extra = extra or {}
     payload = {
         "request_type": request_type,
         "user_intent": state.get("user_message"),
-        "contextualized_search_query": state.get("user_message"),
+        "contextualized_search_query": state.get("contextualized_query") or state.get("user_message"),
         "answer_summary": summary,
-        "clarification_question": None,
-        "missing_parameters": [],
-        "recommended_apis": recs,
-        "multi_step_plan": [],
+        "clarification_question": extra.get("clarification_question") or state.get("clarification_question"),
+        "missing_parameters": extra.get("missing_parameters") or [],
+        "recommended_apis": [] if request_type == "api_plan" else recs,
+        "multi_step_plan": extra.get("multi_step_plan") or state.get("multi_step_plan") or [],
         "expected_result": {
             "label": "expected_or_documented_only",
-            "note": "API recommendation mode — no external API operations are executed.",
+            "note": "These are expected results from the API specification, not live execution.",
             "items": [
                 {
                     "tool_id": r.get("tool_id"),
@@ -192,12 +367,12 @@ def _pack(
         },
         "result_provenance": "local_recommendation",
         "warnings": state.get("warnings") or [],
-        "knowledge_hits": [],
-        "system_search": (extra or {}).get("system_search"),
+        "knowledge_hits": state.get("knowledge_hits") or [],
+        "system_search": extra.get("system_search") or state.get("system_search_result"),
         "retrieved_candidates": {
             "total_registered_tools": deps.registry.count(),
-            "semantic_candidates": [],
-            "keyword_candidates": [],
+            "semantic_candidates": state.get("semantic_ids") or [],
+            "keyword_candidates": state.get("keyword_ids") or [],
             "final_shortlist": state.get("retrieved_tool_ids") or [],
             "selected": [r.get("tool_id") for r in recs],
             "ranking_scores": state.get("ranking_scores") or {},
@@ -206,6 +381,6 @@ def _pack(
             "embedding_latency_ms": state.get("embedding_latency_ms"),
         },
         "agents": ["router", "retriever", "advisor"],
-        "disclaimer": "API recommendation mode — no external API operations are executed.",
+        "disclaimer": "API responses shown here are expected results from specifications, not live execution.",
     }
     return payload

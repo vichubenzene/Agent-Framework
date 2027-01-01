@@ -1,4 +1,4 @@
-import type { ChatResponse, SessionSummary } from "../types/api";
+import type { ChatMessage, ChatResponse, SessionSummary } from "../types/api";
 
 const BASE = "";
 
@@ -28,6 +28,10 @@ export const api = {
     }).then(parse<SessionSummary>),
   deleteSession: (id: string) => fetch(`${BASE}/api/sessions/${id}`, { method: "DELETE" }).then(parse<{ status: string }>),
   clearSession: (id: string) => fetch(`${BASE}/api/sessions/${id}/clear`, { method: "POST" }).then(parse<SessionSummary>),
+  getSession: (id: string) =>
+    fetch(`${BASE}/api/sessions/${id}`).then(
+      parse<SessionSummary & { messages: ChatMessage[] }>,
+    ),
   chat: (session_id: string, message: string) =>
     fetch(`${BASE}/api/chat`, {
       method: "POST",

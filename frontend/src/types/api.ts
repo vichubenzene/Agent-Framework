@@ -36,9 +36,11 @@ export type PlanStep = {
   http_method: string;
   endpoint: string;
   parameters: Record<string, unknown>;
+  request_body?: unknown;
   depends_on: number[];
   output_ref: string;
   expected_output: string;
+  expected_status_code?: number | null;
   missing_parameters: string[];
   ready: boolean;
   notes: string;

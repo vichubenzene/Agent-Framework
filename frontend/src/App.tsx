@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import { Insights } from "./components/Insights";
 import { RecommendationCarousel } from "./components/RecommendationCarousel";
@@ -8,10 +8,10 @@ import type { ChatMessage, ChatResponse, SessionSummary } from "./types/api";
 
 const SUGGESTIONS = [
   "Create an invoice for $50",
-  "What invoice APIs are available?",
-  "How does PayPal invoicing work?",
-  "Create and send an invoice for $50 to a customer",
-  "Search open customer disputes",
+  "Create and send an invoice for $50",
+  "How does invoicing work?",
+  "What tools are available for invoices?",
+  "How many registered tools are loaded?",
 ];
 
 export default function App() {
@@ -37,6 +37,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!activeId) return;
+    void loadSession(activeId);
+  }, [activeId]);
+
+  useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
 
@@ -58,6 +63,23 @@ export default function App() {
     }
   }
 
+  async function loadSession(id: string) {
+    try {
+      const session = await api.getSession(id);
+      const loaded = (session.messages || []).map((m, i) => ({
+        id: `${id}-${i}`,
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: m.content,
+        payload: m.payload,
+      })) as ChatMessage[];
+      setMessages(loaded);
+      const last = [...loaded].reverse().find((m) => m.role === "assistant" && m.payload);
+      setLastResponse(last?.payload || undefined);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load chat");
+    }
+  }
+
   async function refreshSessions() {
     const listed = await api.sessions();
     setSessions(listed.sessions);
@@ -70,8 +92,6 @@ export default function App() {
       const created = await api.createSession();
       await refreshSessions();
       setActiveId(created.id);
-      setMessages([]);
-      setLastResponse(undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Cannot create chat");
     }
@@ -82,8 +102,7 @@ export default function App() {
     if (!content || !activeId || loading) return;
     setInput("");
     setError(null);
-    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: "user", content };
-    setMessages((m) => [...m, userMsg]);
+    setMessages((m) => [...m, { id: crypto.randomUUID(), role: "user", content }]);
     setLoading(true);
     try {
       const payload = await api.chat(activeId, content);
@@ -93,7 +112,7 @@ export default function App() {
         {
           id: crypto.randomUUID(),
           role: "assistant",
-          content: payload.answer_summary || payload.clarification_question || "Recommendation ready.",
+          content: payload.answer_summary || payload.clarification_question || "Ready.",
           payload,
         },
       ]);
@@ -110,19 +129,12 @@ export default function App() {
     void send();
   }
 
-  const sessionCount = sessions.length;
-
   return (
     <div className="flex min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-50">
       <aside className="flex w-72 shrink-0 flex-col border-r border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex items-center gap-2 px-4 py-4">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-900 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">
-            AR
-          </div>
-          <div>
-            <div className="font-semibold">Agentic Recommender</div>
-            <div className="text-xs text-zinc-500">Local Qwen3 · hybrid retrieval</div>
-          </div>
+        <div className="px-4 py-4">
+          <div className="font-semibold">Agent Framework</div>
+          <div className="text-xs text-zinc-500">Local Qwen · hybrid retrieval</div>
         </div>
         <button
           className="mx-3 rounded-xl bg-zinc-900 px-3 py-2 text-sm font-medium text-white dark:bg-white dark:text-zinc-900"
@@ -131,7 +143,7 @@ export default function App() {
           New chat
         </button>
         <p className="px-4 pt-3 text-xs text-zinc-500">
-          Sessions {sessionCount}/{maxSessions}
+          Sessions {sessions.length}/{maxSessions}
         </p>
         <nav className="mt-2 flex-1 space-y-1 overflow-y-auto px-2">
           {sessions.map((s) => (
@@ -139,26 +151,8 @@ export default function App() {
               key={s.id}
               className={`group flex items-center rounded-xl px-2 py-2 ${s.id === activeId ? "bg-zinc-100 dark:bg-zinc-800" : ""}`}
             >
-              <button
-                className="flex-1 truncate text-left text-sm"
-                onClick={() => {
-                  setActiveId(s.id);
-                  setMessages([]);
-                  setLastResponse(undefined);
-                }}
-              >
+              <button className="flex-1 truncate text-left text-sm" onClick={() => setActiveId(s.id)}>
                 {s.title}
-              </button>
-              <button
-                className="hidden text-xs text-zinc-500 group-hover:inline"
-                onClick={async () => {
-                  const title = prompt("Rename chat", s.title);
-                  if (!title) return;
-                  await api.renameSession(s.id, title);
-                  await refreshSessions();
-                }}
-              >
-                Rename
               </button>
               <button
                 className="ml-1 hidden text-xs text-rose-600 group-hover:inline"
@@ -182,12 +176,9 @@ export default function App() {
       </aside>
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex items-center justify-between border-b border-zinc-200 px-6 py-3 dark:border-zinc-800">
-          <div>
-            <div className="text-sm font-medium">API recommendation mode — no external API operations are executed.</div>
-            <div className="text-xs text-zinc-500">
-              Tools: {String(status.tool_count ?? "—")} · Retrieval: {String(status.retrieval_mode ?? "—")} · LLM:{" "}
-              {String(status.ollama_model ?? "qwen3")}
-            </div>
+          <div className="text-xs text-zinc-500">
+            Tools {String(status.tool_count ?? "—")} · {String(status.retrieval_mode ?? "—")} ·{" "}
+            {String(status.ollama_model ?? "qwen3")}
           </div>
           <button
             className="text-sm text-zinc-500"
@@ -198,7 +189,7 @@ export default function App() {
               setLastResponse(undefined);
             }}
           >
-            Clear conversation
+            Clear
           </button>
         </header>
         <div className="flex min-h-0 flex-1">
@@ -206,10 +197,10 @@ export default function App() {
             <div className="flex-1 space-y-4 overflow-y-auto px-6 py-6">
               {!messages.length && !loading ? (
                 <div className="mx-auto max-w-2xl">
-                  <h1 className="text-2xl font-semibold">Recommend the right API, even at 1,000 tools</h1>
+                  <h1 className="text-2xl font-semibold">Find the right API without dumping the catalog</h1>
                   <p className="mt-2 text-zinc-600 dark:text-zinc-400">
-                    Hybrid search shortlists a handful of schemas for the local Qwen model. Results are documented or
-                    illustrative — never live PayPal executions.
+                    Hybrid search shortlists tools, then the agent recommends or plans calls. Responses are from specs, not live
+                    APIs.
                   </p>
                   <div className="mt-4 flex flex-wrap gap-2">
                     {SUGGESTIONS.map((q) => (
@@ -227,10 +218,8 @@ export default function App() {
               {messages.map((m) => (
                 <div key={m.id} className={`mx-auto w-full min-w-0 max-w-3xl ${m.role === "user" ? "text-right" : ""}`}>
                   <div
-                    className={`inline-block rounded-2xl px-4 py-3 text-left ${
-                      m.role === "user"
-                        ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900"
-                        : "bg-white shadow-sm dark:bg-zinc-900"
+                    className={`inline-block max-w-full rounded-2xl px-4 py-3 text-left ${
+                      m.role === "user" ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-white shadow-sm dark:bg-zinc-900"
                     }`}
                   >
                     {m.role === "assistant" ? (
@@ -241,15 +230,14 @@ export default function App() {
                       <div className="whitespace-pre-wrap text-sm">{m.content}</div>
                     )}
                   </div>
-                  {m.payload?.recommended_apis?.length ? (
+                  {m.payload?.clarification_question ? (
+                    <p className="mt-2 text-left text-sm text-amber-700">{m.payload.clarification_question}</p>
+                  ) : null}
+                  {m.payload?.multi_step_plan?.length ? <Workflow steps={m.payload.multi_step_plan} /> : null}
+                  {!m.payload?.multi_step_plan?.length && m.payload?.recommended_apis?.length ? (
                     <RecommendationCarousel apis={m.payload.recommended_apis} />
                   ) : null}
-                  {m.payload?.multi_step_plan?.length ? (
-                    <div className="mt-3 text-left">
-                      <h4 className="mb-2 text-sm font-medium">Multi-step plan (not executed)</h4>
-                      <Workflow steps={m.payload.multi_step_plan} />
-                    </div>
-                  ) : null}
+                  {m.payload?.system_search ? <SystemSearchView data={m.payload.system_search} /> : null}
                   {m.payload?.knowledge_hits?.length ? (
                     <div className="mt-3 rounded-xl bg-white p-3 text-left text-sm dark:bg-zinc-900">
                       {m.payload.knowledge_hits.map((hit, i) => (
@@ -262,7 +250,7 @@ export default function App() {
                   ) : null}
                 </div>
               ))}
-              {loading ? <p className="mx-auto max-w-3xl text-sm text-zinc-500">Selecting tools…</p> : null}
+              {loading ? <p className="mx-auto max-w-3xl text-sm text-zinc-500">Working…</p> : null}
               {error ? <p className="mx-auto max-w-3xl text-sm text-rose-600">{error}</p> : null}
               <div ref={endRef} />
             </div>
@@ -272,7 +260,7 @@ export default function App() {
                   className="min-h-[52px] flex-1 resize-none rounded-2xl border border-zinc-200 bg-white px-4 py-3 text-sm dark:border-zinc-700 dark:bg-zinc-900"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder="Ask for an API, a workflow, or a docs question"
+                  placeholder="Ask for an API, a plan, docs, or system status"
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
@@ -292,12 +280,26 @@ export default function App() {
           </section>
           <aside className="hidden w-80 shrink-0 border-l border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900 lg:block">
             <button className="mb-3 text-sm font-medium" onClick={() => setInsightsOpen(!insightsOpen)}>
-              Retrieval insights {insightsOpen ? "▾" : "▸"}
+              Trace {insightsOpen ? "▾" : "▸"}
             </button>
             {insightsOpen ? <Insights data={lastResponse} /> : null}
           </aside>
         </div>
       </main>
+    </div>
+  );
+}
+
+function SystemSearchView({ data }: { data: unknown }) {
+  const payload = data as { matches?: Array<Record<string, unknown>> };
+  if (!payload?.matches?.length) return null;
+  return (
+    <div className="mt-3 rounded-xl bg-white p-3 text-left text-sm dark:bg-zinc-900">
+      {payload.matches.map((match, i) => (
+        <pre key={i} className="mb-2 max-h-48 overflow-auto rounded-lg bg-zinc-50 p-2 text-xs dark:bg-zinc-800">
+          {JSON.stringify(match, null, 2)}
+        </pre>
+      ))}
     </div>
   );
 }
