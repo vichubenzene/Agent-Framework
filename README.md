@@ -6,6 +6,8 @@ It does not dump every registered tool into the model. Hybrid search shortlists 
 
 API payloads and status codes in the UI are **expected results from specifications, not live execution**.
 
+**Working demo:** [video on Google Drive](https://drive.google.com/file/d/17q6FUWSEaxEVOmU-SNAkbr79BICheiEw/view?usp=sharing)
+
 ## Key features
 
 - Natural-language chat with up to five isolated in-memory sessions
